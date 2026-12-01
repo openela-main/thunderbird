@@ -135,7 +135,7 @@ end}
 
 Summary: Mozilla Thunderbird mail/newsgroup client
 Name: thunderbird
-Version: 153.7.0
+Version: 153.8.0
 Release: 1%{?dist}
 URL: http://www.mozilla.org/projects/thunderbird/
 License: MPLv1.1 or GPLv2+ or LGPLv2+
@@ -163,7 +163,7 @@ ExcludeArch: %{ix86}
 # Link to original tarball: https://archive.mozilla.org/pub/thunderbird/releases/%%{version}%%{?pre_version}/source/thunderbird-%%{version}%%{?pre_version}.processed-source.tar.xz
 Source0: thunderbird-%{version}%{?pre_version}%{?buildnum}.processed-source.tar.xz
 %if %{with langpacks}
-Source1: thunderbird-langpacks-%{version}%{?pre_version}-20261111.tar.xz
+Source1: thunderbird-langpacks-%{version}%{?pre_version}-20261123.tar.xz
 %endif
 Source2: cbindgen-vendor.tar.xz
 Source3: process-official-tarball
@@ -255,6 +255,10 @@ Patch153: firefox-nss-addon-hack.patch
 # ARM run-time patch
 Patch154: rhbz-1354671.patch
 
+# Security fixes
+Patch400: expat-cve-2026-115506.diff
+Patch401: expat-cve-2026-118370.diff
+Patch402: expat-cve-2026-117610.diff
 # ---- Security patches ----
 
 # BUILD REQURES/REQUIRES
@@ -1078,6 +1082,11 @@ echo "--------------------------------------------"
 %endif
 
 # ---- Security patches ----
+pushd parser/expat
+%patch -P400 -p0 -b .expat-cve-2026-115506
+%patch -P401 -p0 -b .expat-cve-2026-118370
+%patch -P402 -p1 -b .expat-cve-2026-117610
+popd
 
 %{__rm} -f .mozconfig
 %{__cp} %{SOURCE10} .mozconfig
@@ -1658,8 +1667,11 @@ gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
 #===============================================================================
 
 %changelog
-* Mon Nov 23 2026 Release Engineering <releng@openela.org> - 153.7.0
+* Tue Dec 01 2026 Release Engineering <releng@openela.org> - 153.8.0
 - Add OpenELA debranding
+
+* Mon Nov 23 2026 Jan Horak <jhorak@redhat.com> - 153.8.0-1
+- Update to 153.8.0 ESR
 
 * Wed Nov 11 2026 Jan Horak <jhorak@redhat.com> - 153.7.0-1
 - Update to 153.7.0 ESR
