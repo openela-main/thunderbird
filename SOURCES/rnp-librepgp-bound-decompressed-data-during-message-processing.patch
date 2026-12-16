@@ -1,0 +1,365 @@
+From c041375f282037a5a25cc6799e5533a7b569683b Mon Sep 17 00:00:00 2001
+From: Ronald Tse <ronald.tse@ribose.com>
+Date: Thu, 5 Nov 2026 11:47:00 +0800
+Subject: [PATCH] librepgp: bound decompressed data during message processing
+
+The message processing path (verify/decrypt) had no limit on the total
+decompressed data: a nested compression bomb could force unbounded CPU
+work regardless of the message's output size, since every compression
+layer of the chain expands while parsing. The dump layer got a budget
+in #2477, but the decrypt/verify paths were left untouched.
+
+Enforce a message-wide budget over decompressed bytes, summed across
+all compression layers, in the compressed sources of the processing
+path. The default limit is 16 GiB, which bounds the worst-case
+decompression work to about a minute while leaving legitimate large
+messages unaffected. Add rnp_op_verify_set_output_limit() so an
+application can raise, lower or disable the limit (0 disables it) for
+a single operation. The dump layer keeps its own limiting source and
+passes no budget.
+
+Adaptation: Apply the change to RNP 0.18.1's operation context, bzip2
+parameters, and json-c dump signature. Add the new FFI function to
+Thunderbird's rnp.symbols export list and retain the upstream test.
+
+Both dump entry points pass nullptr for the verify/decrypt budget.
+The text dumper has independent limits from #2477. The exported JSON
+dumper is outside both backports' limits.
+
+Upstream-PR: https://github.com/rnpgp/rnp/pull/2555
+Advisory: https://github.com/advisories/GHSA-66qp-cc68-9x65
+CVE: CVE-2026-144697
+---
+ comm/third_party/rnp/include/rnp/rnp.h             | 13 ++++
+ comm/third_party/rnp/rnp.symbols                   |  1 +
+ comm/third_party/rnp/src/lib/rnp.cpp               | 11 ++++
+ comm/third_party/rnp/src/librepgp/stream-ctx.h     |  3 +
+ comm/third_party/rnp/src/librepgp/stream-def.h     |  4 ++
+ comm/third_party/rnp/src/librepgp/stream-dump.cpp  |  4 +-
+ comm/third_party/rnp/src/librepgp/stream-parse.cpp | 32 ++++++++--
+ comm/third_party/rnp/src/librepgp/stream-parse.h   |  6 +-
+ comm/third_party/rnp/src/tests/streams.cpp         | 70 ++++++++++++++++++++++
+ 9 files changed, 136 insertions(+), 8 deletions(-)
+
+diff --git a/comm/third_party/rnp/include/rnp/rnp.h b/comm/third_party/rnp/include/rnp/rnp.h
+index 5cbaf37a71..73001a1388 100644
+--- a/comm/third_party/rnp/include/rnp/rnp.h
++++ b/comm/third_party/rnp/include/rnp/rnp.h
+@@ -3160,6 +3160,19 @@ RNP_API rnp_result_t rnp_op_verify_set_flags(rnp_op_verify_t op, uint32_t flags)
+  */
+ RNP_API rnp_result_t rnp_op_verify_execute(rnp_op_verify_t op);
+ 
++/** @brief Set the limit for decompressed data during message processing.
++ *
++ *  The limit counts decompressed bytes over all compression layers of the message,
++ *  bounding the work a decompression bomb can force during verification/decryption.
++ *  When the limit is exceeded, processing fails with an error.
++ *
++ *  @param op opaque verification context.
++ *  @param limit maximum number of decompressed bytes allowed, summed across all
++ *         compression layers. Default is 16 GiB. Pass 0 to disable the limit.
++ *  @return RNP_SUCCESS if call succeeded.
++ */
++RNP_API rnp_result_t rnp_op_verify_set_output_limit(rnp_op_verify_t op, uint64_t limit);
++
+ /** @brief Get number of the signatures for verified data.
+  *  @param op opaque verification context. Must be initialized and have execute() called on it.
+  *  @param count result will be stored here on success.
+diff --git a/comm/third_party/rnp/rnp.symbols b/comm/third_party/rnp/rnp.symbols
+index bae8595edb..7c2a1dbb30 100644
+--- a/comm/third_party/rnp/rnp.symbols
++++ b/comm/third_party/rnp/rnp.symbols
+@@ -200,6 +200,7 @@ rnp_op_verify_get_symenc_count
+ rnp_op_verify_get_used_recipient
+ rnp_op_verify_get_used_symenc
+ rnp_op_verify_set_flags
++rnp_op_verify_set_output_limit
+ rnp_op_verify_signature_get_handle
+ rnp_op_verify_signature_get_hash
+ rnp_op_verify_signature_get_key
+diff --git a/comm/third_party/rnp/src/lib/rnp.cpp b/comm/third_party/rnp/src/lib/rnp.cpp
+index 85c43b96f0..b3c4e271f1 100644
+--- a/comm/third_party/rnp/src/lib/rnp.cpp
++++ b/comm/third_party/rnp/src/lib/rnp.cpp
+@@ -3379,6 +3379,17 @@ try {
+ }
+ FFI_GUARD
+ 
++rnp_result_t
++rnp_op_verify_set_output_limit(rnp_op_verify_t op, uint64_t limit)
++try {
++    if (!op) {
++        return RNP_ERROR_NULL_POINTER;
++    }
++    op->rnpctx.max_decompressed = limit;
++    return RNP_SUCCESS;
++}
++FFI_GUARD
++
+ rnp_result_t
+ rnp_op_verify_execute(rnp_op_verify_t op)
+ try {
+diff --git a/comm/third_party/rnp/src/librepgp/stream-ctx.h b/comm/third_party/rnp/src/librepgp/stream-ctx.h
+index 0f4915b017..49311a822f 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-ctx.h
++++ b/comm/third_party/rnp/src/librepgp/stream-ctx.h
+@@ -31,6 +31,7 @@
+ #include <stdbool.h>
+ #include <sys/types.h>
+ #include "types.h"
++#include "stream-def.h"
+ #include <string>
+ #include <list>
+ #include "key.hpp"
+@@ -110,6 +111,8 @@ typedef struct rnp_ctx_t {
+     bool           overwrite{}; /* allow to overwrite output file if exists */
+     bool           armor{};     /* whether to use ASCII armor on output */
+     bool           no_wrap{};   /* do not wrap source in literal data packet */
++    uint64_t       max_decompressed{MAXIMUM_DECOMPRESSED_SIZE}; /* decompressed data limit per
++                                                                     message, 0 = unlimited */
+ #if defined(ENABLE_CRYPTO_REFRESH)
+     bool enable_pkesk_v6{}; /* allows pkesk v6 if list of recipients is suitable */
+ #endif
+diff --git a/comm/third_party/rnp/src/librepgp/stream-def.h b/comm/third_party/rnp/src/librepgp/stream-def.h
+index 0349e643b2..58c49df68b 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-def.h
++++ b/comm/third_party/rnp/src/librepgp/stream-def.h
+@@ -66,6 +66,10 @@
+ #define MAXIMUM_DUMP_PKTS 32768
+ #define MAXIMUM_DUMP_DECOMPRESSED_SIZE (256 * 1024 * 1024)
+ 
++/* Maximum decompressed data per message, summed across all compression layers.
++ * Protects the message processing path from decompression bombs; 0 disables the limit. */
++#define MAXIMUM_DECOMPRESSED_SIZE (16ULL * 1024 * 1024 * 1024)
++
+ /* Maximum text line length supported by GnuPG */
+ #define MAXIMUM_GNUPG_LINELEN 19995
+ 
+diff --git a/comm/third_party/rnp/src/librepgp/stream-dump.cpp b/comm/third_party/rnp/src/librepgp/stream-dump.cpp
+index b5b857595f..0174b4228d 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-dump.cpp
++++ b/comm/third_party/rnp/src/librepgp/stream-dump.cpp
+@@ -1477,7 +1477,7 @@ rnp_result_t
+ DumpContextDst::dump_compressed()
+ {
+     std::unique_ptr<Source> zsrc(new Source());
+-    auto                    ret = init_compressed_src(&zsrc->src(), &src);
++    auto                    ret = init_compressed_src(&zsrc->src(), &src, nullptr);
+     if (ret) {
+         return ret;
+     }
+@@ -2584,7 +2584,7 @@ rnp_result_t
+ DumpContextJson::dump_compressed(json_object *pkt)
+ {
+     std::unique_ptr<Source> zsrc(new Source());
+-    auto                    ret = init_compressed_src(&zsrc->src(), &src);
++    auto                    ret = init_compressed_src(&zsrc->src(), &src, nullptr);
+     if (ret) {
+         return ret;
+     }
+diff --git a/comm/third_party/rnp/src/librepgp/stream-parse.cpp b/comm/third_party/rnp/src/librepgp/stream-parse.cpp
+index 5320861907..baa304f72d 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-parse.cpp
++++ b/comm/third_party/rnp/src/librepgp/stream-parse.cpp
+@@ -72,6 +72,7 @@ typedef struct pgp_processing_ctx_t {
+     pgp_source_t *          literal_src;
+     pgp_message_t           msg_type;
+     pgp_dest_t              output;
++    uint64_t                decomp_left{}; /* remaining decompressed bytes over all layers */
+     std::list<pgp_source_t> sources;
+ 
+     ~pgp_processing_ctx_t();
+@@ -163,6 +164,7 @@ typedef struct pgp_source_signed_param_t {
+ typedef struct pgp_source_compressed_param_t {
+     pgp_source_packet_param_t pkt; /* underlying packet-related params */
+     pgp_compression_type_t    alg;
++    uint64_t *                decomp_left; /* shared decompressed-data budget of the message */
+     union {
+         z_stream  z;
+         bz_stream bz;
+@@ -348,6 +350,21 @@ literal_src_close(pgp_source_t *src)
+     }
+ }
+ 
++static bool
++compressed_budget_consume(pgp_source_compressed_param_t *param, size_t produced)
++{
++    if (!param->decomp_left) {
++        /* no budget set: the caller bounds the data itself (dump layer) */
++        return true;
++    }
++    if (produced > *param->decomp_left) {
++        RNP_LOG("decompressed data exceeds the allowed limit");
++        return false;
++    }
++    *param->decomp_left -= produced;
++    return true;
++}
++
+ static bool
+ compressed_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
+ {
+@@ -366,7 +383,7 @@ compressed_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
+             RNP_LOG("failed to read uncompressed data");
+             return false;
+         }
+-        return true;
++        return compressed_budget_consume(param, *readres);
+     }
+     if ((param->alg == PGP_C_ZIP) || (param->alg == PGP_C_ZLIB)) {
+         param->z.next_out = (Bytef *) buf;
+@@ -405,7 +422,7 @@ compressed_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
+         }
+         param->inpos = param->z.next_in - param->in;
+         *readres = len - param->z.avail_out;
+-        return true;
++        return compressed_budget_consume(param, *readres);
+     }
+ #ifdef HAVE_BZLIB_H
+     if (param->alg == PGP_C_BZIP2) {
+@@ -446,7 +463,7 @@ compressed_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
+ 
+         param->inpos = (uint8_t *) param->bz.next_in - param->in;
+         *readres = len - param->bz.avail_out;
+-        return true;
++        return compressed_budget_consume(param, *readres);
+     }
+ #endif
+     return false;
+@@ -1925,7 +1942,7 @@ get_literal_src_hdr(pgp_source_t &src)
+ }
+ 
+ rnp_result_t
+-init_compressed_src(pgp_source_t *src, pgp_source_t *readsrc)
++init_compressed_src(pgp_source_t *src, pgp_source_t *readsrc, uint64_t *decomp_left)
+ {
+     rnp_result_t                   errcode = RNP_ERROR_GENERIC;
+     pgp_source_compressed_param_t *param;
+@@ -1938,6 +1955,7 @@ init_compressed_src(pgp_source_t *src, pgp_source_t *readsrc)
+ 
+     param = (pgp_source_compressed_param_t *) src->param;
+     param->pkt.readsrc = readsrc;
++    param->decomp_left = decomp_left;
+     src->raw_read = compressed_src_read;
+     src->raw_close = compressed_src_close;
+     src->type = PGP_STREAM_COMPRESSED;
+@@ -2678,7 +2696,7 @@ init_packet_sequence(pgp_processing_ctx_t &ctx, pgp_source_t &src)
+             ret = init_signed_src(&ctx.handler, &psrc, lsrc);
+             break;
+         case PGP_PKT_COMPRESSED:
+-            ret = init_compressed_src(&psrc, lsrc);
++            ret = init_compressed_src(&psrc, lsrc, &ctx.decomp_left);
+             break;
+         case PGP_PKT_LITDATA:
+             if ((lsrc != &src) && (lsrc->type != PGP_STREAM_ENCRYPTED) &&
+@@ -2791,6 +2809,10 @@ process_pgp_source(pgp_parse_handler_t *handler, pgp_source_t &src)
+     uint8_t *            readbuf = NULL;
+ 
+     ctx.handler = *handler;
++    /* Shared decompressed-data budget across all compression layers of the message */
++    ctx.decomp_left = (handler->ctx && handler->ctx->max_decompressed) ?
++                        handler->ctx->max_decompressed :
++                        UINT64_MAX;
+     /* Building readers sequence. Checking whether it is binary data */
+     if (is_pgp_source(src)) {
+         res = init_packet_sequence(ctx, src);
+diff --git a/comm/third_party/rnp/src/librepgp/stream-parse.h b/comm/third_party/rnp/src/librepgp/stream-parse.h
+index b2f7986d8b..afab2b1a8e 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-parse.h
++++ b/comm/third_party/rnp/src/librepgp/stream-parse.h
+@@ -87,9 +87,13 @@ rnp_result_t process_pgp_source(pgp_parse_handler_t *handler, pgp_source_t &src)
+ /* @brief Init source with OpenPGP compressed data packet
+  * @param src allocated pgp_source_t structure
+  * @param readsrc source to read compressed data from
++ * @param decomp_left message-wide budget of decompressed bytes, shared across all
++ *        compression layers; nullptr disables the budget
+  * @return RNP_SUCCESS on success or error code otherwise
+  */
+-rnp_result_t init_compressed_src(pgp_source_t *src, pgp_source_t *readsrc);
++rnp_result_t init_compressed_src(pgp_source_t *src,
++                                 pgp_source_t *readsrc,
++                                 uint64_t *    decomp_left);
+ 
+ /* @brief Get compression algorithm used in compressed source
+  * @param src compressed source, initialized with init_compressed_src
+diff --git a/comm/third_party/rnp/src/tests/streams.cpp b/comm/third_party/rnp/src/tests/streams.cpp
+index 135687e740..69da05c7b2 100644
+--- a/comm/third_party/rnp/src/tests/streams.cpp
++++ b/comm/third_party/rnp/src/tests/streams.cpp
+@@ -332,6 +332,76 @@ TEST_F(rnp_tests, test_stream_file)
+     assert_int_equal(rnp_unlink(dirname), 0);
+ }
+ 
++/* Frame a literal data packet with the given payload, wrapped into an uncompressed
++ * compressed packet, so a large message can be built without a compression library. */
++static std::vector<uint8_t>
++compressed_literal_packet(const std::vector<uint8_t> &payload)
++{
++    pgp_packet_body_t lit(PGP_PKT_LITDATA);
++    lit.add_byte('b');
++    lit.add_byte(0);
++    lit.add_uint32(0);
++    lit.add(payload.data(), payload.size());
++    rnp::MemoryDest litdst;
++    lit.write(litdst.dst());
++    auto litpkt = litdst.to_vector();
++
++    pgp_packet_body_t comp(PGP_PKT_COMPRESSED);
++    comp.add_byte(PGP_C_NONE);
++    comp.add(litpkt.data(), litpkt.size());
++
++    rnp::MemoryDest dst;
++    comp.write(dst.dst());
++    return dst.to_vector();
++}
++
++TEST_F(rnp_tests, test_stream_decompression_limit)
++{
++    /* message decompressing to well over the default literal size */
++    std::vector<uint8_t> payload(2 * 1024 * 1024, 'x');
++    auto                 msg = compressed_literal_packet(payload);
++
++    rnp_ffi_t ffi = NULL;
++    assert_rnp_success(rnp_ffi_create(&ffi, "GPG", "GPG"));
++    assert_rnp_success(rnp_ffi_set_key_provider(ffi, unused_getkeycb, NULL));
++    assert_rnp_success(rnp_ffi_set_pass_provider(ffi, unused_getpasscb, NULL));
++
++    rnp_input_t input = NULL;
++    rnp_output_t output = NULL;
++    rnp_op_verify_t op = NULL;
++
++    /* limit below the message size: processing must fail */
++    assert_rnp_success(rnp_input_from_memory(&input, msg.data(), msg.size(), false));
++    assert_rnp_success(rnp_output_to_null(&output));
++    assert_rnp_success(rnp_op_verify_create(&op, ffi, input, output));
++    assert_rnp_success(rnp_op_verify_set_output_limit(op, 1024 * 1024));
++    assert_rnp_failure(rnp_op_verify_execute(op));
++    rnp_op_verify_destroy(op);
++    rnp_input_destroy(input);
++    rnp_output_destroy(output);
++
++    /* unlimited: processing succeeds */
++    assert_rnp_success(rnp_input_from_memory(&input, msg.data(), msg.size(), false));
++    assert_rnp_success(rnp_output_to_null(&output));
++    assert_rnp_success(rnp_op_verify_create(&op, ffi, input, output));
++    assert_rnp_success(rnp_op_verify_set_output_limit(op, 0));
++    assert_rnp_success(rnp_op_verify_execute(op));
++    rnp_op_verify_destroy(op);
++    rnp_input_destroy(input);
++    rnp_output_destroy(output);
++
++    /* default limit does not affect normal-sized messages */
++    assert_rnp_success(rnp_input_from_memory(&input, msg.data(), msg.size(), false));
++    assert_rnp_success(rnp_output_to_null(&output));
++    assert_rnp_success(rnp_op_verify_create(&op, ffi, input, output));
++    assert_rnp_success(rnp_op_verify_execute(op));
++    rnp_op_verify_destroy(op);
++    rnp_input_destroy(input);
++    rnp_output_destroy(output);
++
++    rnp_ffi_destroy(ffi);
++}
++
+ TEST_F(rnp_tests, test_stream_signatures)
+ {
+     pgp::pkt::Signature sig;

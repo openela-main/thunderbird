@@ -1,0 +1,77 @@
+From e31ead0590806a7f6ef1236b80ba1badf0b4f891 Mon Sep 17 00:00:00 2001
+From: Dickson Wu <33645481+DicksonWu654@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:45:23 +0800
+Subject: [PATCH] librepgp: skip the CFB quick check for public-key session
+ keys on MDC-protected data
+
+Reported by Dickson Wu (SEAL & CertiK) in GHSA-6vr8-2f6h-j5q2: the
+quick-check comparison in encrypted_decrypt_cfb_header() returned a
+distinct error before the SEIPD v1 MDC check on the public-key
+session-key path, exposing the legacy CFB quick-check oracle described
+in RFC 4880 section 13.9. The prefix comparison is skipped when the
+encrypted data carries an MDC, so the result is reported at the MDC
+check; the password-based and unprotected CFB paths keep the prefix
+check.
+
+(cherry picked from commit ae7ff1e51a82ba42772c66019b948e90f07cf12e)
+
+Adaptation: Apply only the implementation commit to Thunderbird's
+vendored RNP 0.18.1. Thunderbird does not build RNP's standalone FFI
+test suite, so the regression in cf099576f09b is omitted. The style
+follow-up (671252fd6f48) only wraps the password-path condition.
+
+The advisory's Fix section limits the change to public-key session
+keys on MDC-protected data and states: "The passphrase path retains
+the prefix check for password selection, and the unprotected CFB
+path retains it."
+
+Upstream-PR: https://github.com/rnpgp/rnp/pull/2634
+Advisory: https://github.com/rnpgp/rnp/security/advisories/GHSA-6vr8-2f6h-j5q2
+CVE: CVE-2026-144690
+---
+ comm/third_party/rnp/src/librepgp/stream-parse.cpp | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/comm/third_party/rnp/src/librepgp/stream-parse.cpp b/comm/third_party/rnp/src/librepgp/stream-parse.cpp
+index baa304f72d..297fdcb1eb 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-parse.cpp
++++ b/comm/third_party/rnp/src/librepgp/stream-parse.cpp
+@@ -1484,7 +1484,8 @@ cleartext_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
+ static bool
+ encrypted_decrypt_cfb_header(pgp_source_encrypted_param_t *param,
+                              pgp_symm_alg_t                alg,
+-                             uint8_t *                     key)
++                             uint8_t *                     key,
++                             bool                          check_prefix)
+ {
+     pgp_crypt_t crypt;
+     uint8_t     enchdr[PGP_MAX_BLOCK_SIZE + 2];
+@@ -1509,7 +1510,8 @@ encrypted_decrypt_cfb_header(pgp_source_encrypted_param_t *param,
+ 
+     pgp_cipher_cfb_decrypt(&crypt, dechdr, enchdr, blsize + 2);
+ 
+-    if ((dechdr[blsize] != dechdr[blsize - 2]) || (dechdr[blsize + 1] != dechdr[blsize - 1])) {
++    if (check_prefix && ((dechdr[blsize] != dechdr[blsize - 2]) ||
++                         (dechdr[blsize + 1] != dechdr[blsize - 1]))) {
+         RNP_LOG("checksum check failed");
+         goto error;
+     }
+@@ -1698,7 +1700,8 @@ encrypted_try_key(pgp_source_encrypted_param_t *param,
+     bool res = false;
+     if (param->use_cfb()) {
+         /* Decrypt header */
+-        res = encrypted_decrypt_cfb_header(param, sesskey.salg, decbuf.data());
++        res = encrypted_decrypt_cfb_header(
++          param, sesskey.salg, decbuf.data(), param->auth_type != rnp::AuthType::MDC);
+     } else {
+         /* Start AEAD decrypting, assuming we have correct key */
+         res = encrypted_start_aead(param, sesskey.salg, decbuf.data());
+@@ -1793,7 +1796,7 @@ encrypted_try_password(pgp_source_encrypted_param_t *param, const char *password
+         }
+ 
+         /* Decrypt header for CFB */
+-        if (param->use_cfb() && !encrypted_decrypt_cfb_header(param, alg, keybuf.data())) {
++        if (param->use_cfb() && !encrypted_decrypt_cfb_header(param, alg, keybuf.data(), true)) {
+             continue;
+         }
+         if (!param->use_cfb() &&

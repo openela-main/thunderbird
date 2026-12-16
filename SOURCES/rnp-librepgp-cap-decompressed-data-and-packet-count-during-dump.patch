@@ -1,0 +1,226 @@
+From ee0deafb21d8460b5e5ff397472adabd561da6a6 Mon Sep 17 00:00:00 2001
+From: Ronald Tse <ronald.tse@ribose.com>
+Date: Tue, 1 Sep 2026 08:53:08 +0200
+Subject: [PATCH] librepgp: cap decompressed data and packet count during dump
+
+A crafted nested compressed data packet made the dump consume unbounded
+memory and time: each zlib layer expands up to ~1032x, and the JSON dump
+accumulated the whole decompressed packet stream in the DOM (fuzz_dump
+OOM at 2.1GB from a 4KB input, also reachable via rnp --list-packets on
+a crafted file). The existing MAXIMUM_NESTING_LEVEL and
+MAXIMUM_STREAM_PKTS checks did not help since they bound neither the
+decompressed size nor the number of non-streaming packets.
+
+Each dump call now shares a 256MB decompressed-data budget, enforced by
+a limiting source on top of every decompressed stream, and stops after
+32768 packets. Reaching a limit truncates the dump gracefully.
+
+Adaptation: Apply the 256 MiB budget and 32,768-packet cap only to the
+text dumper. The exported rnp_dump_packets_to_json() has neither new
+limit; Thunderbird does not call it. RNP 0.18.1 dumps one armored block,
+so the upstream loop change does not apply. The armored child shares
+the budget through copy_params(). Omit the upstream fuzz test.
+Construct and destroy the limiting source's shared budget reference
+explicitly so this patch stands on its own before the raw-pointer
+follow-up.
+
+Upstream-PR: https://github.com/rnpgp/rnp/pull/2477
+Related-PR: https://github.com/rnpgp/rnp/pull/2555
+Related-Advisory: https://github.com/advisories/GHSA-66qp-cc68-9x65
+Related-CVE: CVE-2026-144697 (verification and decryption)
+---
+ comm/third_party/rnp/src/librepgp/stream-def.h    |  5 ++
+ comm/third_party/rnp/src/librepgp/stream-dump.cpp | 72 ++++++++++++++++++++++-
+ comm/third_party/rnp/src/librepgp/stream-dump.h   | 19 +++++-
+ 3 files changed, 94 insertions(+), 2 deletions(-)
+
+diff --git a/comm/third_party/rnp/src/librepgp/stream-def.h b/comm/third_party/rnp/src/librepgp/stream-def.h
+index 583bfb4110..0349e643b2 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-def.h
++++ b/comm/third_party/rnp/src/librepgp/stream-def.h
+@@ -61,6 +61,11 @@
+ #define MAXIMUM_STREAM_PKTS 16
+ #define MAXIMUM_ERROR_PKTS 64
+ 
++/* Limits for the packet dump, making nested decompression bombs and packet
++ * floods non-lethal for memory/time (text dump path) */
++#define MAXIMUM_DUMP_PKTS 32768
++#define MAXIMUM_DUMP_DECOMPRESSED_SIZE (256 * 1024 * 1024)
++
+ /* Maximum text line length supported by GnuPG */
+ #define MAXIMUM_GNUPG_LINELEN 19995
+ 
+diff --git a/comm/third_party/rnp/src/librepgp/stream-dump.cpp b/comm/third_party/rnp/src/librepgp/stream-dump.cpp
+index 3dd7cd5d2e..999375048d 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-dump.cpp
++++ b/comm/third_party/rnp/src/librepgp/stream-dump.cpp
+@@ -49,6 +49,7 @@
+ #include "key.hpp"
+ #include "json-utils.h"
+ #include <algorithm>
++#include <new>
+ #ifndef __STDC_FORMAT_MACROS
+ #define __STDC_FORMAT_MACROS
+ #endif
+@@ -567,6 +568,55 @@ dst_hexdump(pgp_dest_t &dst, const std::vector<uint8_t> &data)
+ namespace rnp {
+ using namespace pgp;
+ 
++/* Source wrapper which limits the number of bytes which may be read through it,
++ * used on top of the decompressed packet contents during the dump. */
++typedef struct dump_limited_src_param_t {
++    pgp_source_t *                 readsrc;
++    std::shared_ptr<dump_budget_t> budget;
++} dump_limited_src_param_t;
++
++static bool
++dump_limited_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
++{
++    auto param = static_cast<dump_limited_src_param_t *>(src->param);
++    if (!param->budget->left) {
++        if (!param->budget->hit) {
++            RNP_LOG("too much decompressed data during the dump, stopping.");
++            param->budget->hit = true;
++        }
++        return false;
++    }
++    len = std::min(len, param->budget->left);
++    if (!param->readsrc->read(buf, len, readres)) {
++        return false;
++    }
++    param->budget->left -= *readres;
++    return true;
++}
++
++static void
++dump_limited_src_close(pgp_source_t *src)
++{
++    auto param = static_cast<dump_limited_src_param_t *>(src->param);
++    param->~dump_limited_src_param_t();
++    free(param);
++}
++
++static rnp_result_t
++init_dump_limited_src(pgp_source_t *                        src,
++                      pgp_source_t *                        readsrc,
++                      const std::shared_ptr<dump_budget_t> &budget)
++{
++    if (!init_src_common(src, sizeof(dump_limited_src_param_t))) {
++        return RNP_ERROR_OUT_OF_MEMORY; // LCOV_EXCL_LINE
++    }
++    new (src->param) dump_limited_src_param_t{readsrc, budget};
++    src->raw_read = dump_limited_src_read;
++    src->raw_close = dump_limited_src_close;
++    src->type = PGP_STREAM_PARLEN_PACKET;
++    return RNP_SUCCESS;
++}
++
+ void
+ DumpContext::copy_params(const DumpContext &ctx)
+ {
+@@ -577,6 +627,8 @@ DumpContext::copy_params(const DumpContext &ctx)
+     layers = ctx.layers;
+     stream_pkts = ctx.stream_pkts;
+     failures = ctx.failures;
++    dumped_pkts = ctx.dumped_pkts;
++    zbudget = ctx.zbudget;
+ }
+ 
+ bool
+@@ -1431,6 +1483,10 @@ DumpContextDst::dump_compressed()
+     if (ret) {
+         return ret;
+     }
++    Source lsrc;
++    if ((ret = init_dump_limited_src(&lsrc.src(), &zsrc->src(), zbudget))) {
++        return ret;
++    }
+ 
+     dst_printf(dst, "Compressed data packet\n");
+     indent_dest_increase(dst);
+@@ -1440,10 +1496,14 @@ DumpContextDst::dump_compressed()
+     dst_print_zalg(dst, NULL, (pgp_compression_type_t) zalg);
+     dst_printf(dst, "Decompressed contents:\n");
+ 
+-    std::unique_ptr<DumpContextDst> ctx(new DumpContextDst(zsrc->src(), dst));
++    std::unique_ptr<DumpContextDst> ctx(new DumpContextDst(lsrc.src(), dst));
+     ctx->copy_params(*this);
+     ret = ctx->dump(true);
+     copy_params(*ctx);
++    if (ret && zbudget->hit) {
++        dst_printf(dst, ":too much decompressed data, stopping.\n");
++        ret = RNP_SUCCESS;
++    }
+     indent_dest_decrease(dst);
+     return ret;
+ }
+@@ -1510,6 +1570,16 @@ DumpContextDst::dump_raw_packets()
+     }
+ 
+     while (!src.eof()) {
++        if (zbudget->hit) {
++            dst_printf(dst, ":too much decompressed data, stopping.\n");
++            return RNP_SUCCESS;
++        }
++        if (++dumped_pkts > MAXIMUM_DUMP_PKTS) {
++            RNP_LOG("Too many packets during the dump.");
++            dst_printf(dst, ":too many packets, stopping.\n");
++            return RNP_SUCCESS;
++        }
++
+         pgp_packet_hdr_t hdr{};
+         size_t           off = src.readb;
+         rnp_result_t     hdrret = stream_peek_packet_hdr(&src, &hdr);
+diff --git a/comm/third_party/rnp/src/librepgp/stream-dump.h b/comm/third_party/rnp/src/librepgp/stream-dump.h
+index 872ad224b6..4ba9e319e2 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-dump.h
++++ b/comm/third_party/rnp/src/librepgp/stream-dump.h
+@@ -30,15 +30,26 @@
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <sys/types.h>
++#include <memory>
+ #include "json_object.h"
+ #include "json.h"
+ #include "rnp.h"
++#include "stream-def.h"
+ #include "stream-common.h"
+ #include "stream-packet.h"
+ #include "sig_subpacket.hpp"
+ #include "key_material.hpp"
+ 
+ namespace rnp {
++
++/* Budget of the decompressed data which may be processed during the single dump
++ * call. Shared between all dump layers, so nested decompression bombs cannot
++ * exceed it. */
++struct dump_budget_t {
++    size_t left;
++    bool   hit;
++};
++
+ class DumpContext {
+   protected:
+     bool          dump_mpi{};
+@@ -47,6 +58,9 @@ class DumpContext {
+     size_t        layers{};
+     size_t        stream_pkts{};
+     size_t        failures{};
++    size_t        dumped_pkts{};
++    /* shared between all (nested) dump contexts */
++    std::shared_ptr<dump_budget_t> zbudget{};
+     pgp_source_t &src;
+ 
+     virtual rnp_result_t dump_raw_packets() = 0;
+@@ -55,7 +69,10 @@ class DumpContext {
+     bool                 skip_cleartext();
+ 
+   public:
+-    DumpContext(pgp_source_t &asrc) : src(asrc){};
++    DumpContext(pgp_source_t &asrc)
++        : zbudget(std::make_shared<dump_budget_t>(
++            dump_budget_t{MAXIMUM_DUMP_DECOMPRESSED_SIZE, false})),
++          src(asrc){};
+     virtual ~DumpContext(){};
+ 
+     void

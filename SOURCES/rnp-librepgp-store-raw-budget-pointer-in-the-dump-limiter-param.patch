@@ -1,0 +1,82 @@
+From 644ba3db81b37b907a31e3d24ba0676da23b8b56 Mon Sep 17 00:00:00 2001
+From: Ronald Tse <ronald.tse@ribose.com>
+Date: Tue, 1 Sep 2026 09:50:13 +0200
+Subject: [PATCH] librepgp: store raw budget pointer in the dump limiter param
+
+The limiting source param held a shared_ptr which was released via
+free() instead of its destructor, leaking one reference (and with it
+the whole shared budget allocation) per compressed packet - caught by
+LeakSanitizer on the CI sanitizer legs. The parent dump context owns
+the budget and always outlives the limiter, so a raw pointer suffices.
+
+Adaptation: Switch the text limiter to a borrowed pointer and remove
+the explicit shared_ptr construction and destruction added by the
+preceding Thunderbird backport.
+
+Upstream-PR: https://github.com/rnpgp/rnp/pull/2477
+Related-PR: https://github.com/rnpgp/rnp/pull/2555
+Related-Advisory: https://github.com/advisories/GHSA-66qp-cc68-9x65
+Related-CVE: CVE-2026-144697 (verification and decryption)
+---
+ comm/third_party/rnp/src/librepgp/stream-dump.cpp | 20 +++++++++-----------
+ 1 file changed, 9 insertions(+), 11 deletions(-)
+
+diff --git a/comm/third_party/rnp/src/librepgp/stream-dump.cpp b/comm/third_party/rnp/src/librepgp/stream-dump.cpp
+index 999375048d..b5b857595f 100644
+--- a/comm/third_party/rnp/src/librepgp/stream-dump.cpp
++++ b/comm/third_party/rnp/src/librepgp/stream-dump.cpp
+@@ -49,7 +49,6 @@
+ #include "key.hpp"
+ #include "json-utils.h"
+ #include <algorithm>
+-#include <new>
+ #ifndef __STDC_FORMAT_MACROS
+ #define __STDC_FORMAT_MACROS
+ #endif
+@@ -571,8 +570,9 @@ using namespace pgp;
+ /* Source wrapper which limits the number of bytes which may be read through it,
+  * used on top of the decompressed packet contents during the dump. */
+ typedef struct dump_limited_src_param_t {
+-    pgp_source_t *                 readsrc;
+-    std::shared_ptr<dump_budget_t> budget;
++    pgp_source_t *readsrc;
++    /* owned by the parent dump context, which outlives this source */
++    dump_budget_t *budget;
+ } dump_limited_src_param_t;
+ 
+ static bool
+@@ -597,20 +597,18 @@ dump_limited_src_read(pgp_source_t *src, void *buf, size_t len, size_t *readres)
+ static void
+ dump_limited_src_close(pgp_source_t *src)
+ {
+-    auto param = static_cast<dump_limited_src_param_t *>(src->param);
+-    param->~dump_limited_src_param_t();
+-    free(param);
++    free(src->param);
+ }
+ 
+ static rnp_result_t
+-init_dump_limited_src(pgp_source_t *                        src,
+-                      pgp_source_t *                        readsrc,
+-                      const std::shared_ptr<dump_budget_t> &budget)
++init_dump_limited_src(pgp_source_t *src, pgp_source_t *readsrc, dump_budget_t *budget)
+ {
+     if (!init_src_common(src, sizeof(dump_limited_src_param_t))) {
+         return RNP_ERROR_OUT_OF_MEMORY; // LCOV_EXCL_LINE
+     }
+-    new (src->param) dump_limited_src_param_t{readsrc, budget};
++    auto param = static_cast<dump_limited_src_param_t *>(src->param);
++    param->readsrc = readsrc;
++    param->budget = budget;
+     src->raw_read = dump_limited_src_read;
+     src->raw_close = dump_limited_src_close;
+     src->type = PGP_STREAM_PARLEN_PACKET;
+@@ -1484,7 +1482,7 @@ DumpContextDst::dump_compressed()
+         return ret;
+     }
+     Source lsrc;
+-    if ((ret = init_dump_limited_src(&lsrc.src(), &zsrc->src(), zbudget))) {
++    if ((ret = init_dump_limited_src(&lsrc.src(), &zsrc->src(), zbudget.get()))) {
+         return ret;
+     }
+ 

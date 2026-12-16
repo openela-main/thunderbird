@@ -1,0 +1,107 @@
+From 6948ca079f05929143e983d3c40d56028ee47ebd Mon Sep 17 00:00:00 2001
+From: Ana Bobillo <anabobillo3@gmail.com>
+Date: Tue, 20 Oct 2026 00:01:03 +0200
+Subject: [PATCH] crypto: check the DSA signature size in the OpenSSL backend
+ verify
+
+dsa::Key::verify() in the OpenSSL backend DER-encodes the signature
+into a buffer sized from the key's q (2 * q.size() + 16), but r and s
+come from the signature packet as they were parsed, with no bound
+against q. encode_sig() writes the whole encoding whatever the buffer
+size, so a signature whose r and s are long enough is written past the
+end of dersig.
+
+The Botan backend has always refused such signatures up front with
+RNP_ERROR_BAD_PARAMETERS ("Wrong signature"), as a valid r or s is
+always below q. Do the same check in the OpenSSL backend before the
+signature is encoded, so both backends behave alike.
+
+Add test_dsa_verify_rs_size_check: a DSA signature verifies, with r or
+s replaced by a 512-byte value verification fails with
+RNP_ERROR_BAD_PARAMETERS on both backends, and an r as long as q but
+not below it still goes to the signature check and fails with
+RNP_ERROR_SIGNATURE_INVALID.
+
+Adaptation: Adjust the file paths and hunk offsets for Thunderbird's
+vendored RNP 0.18.1. Keep the upstream regression test.
+
+Upstream-PR: https://github.com/rnpgp/rnp/pull/2506
+Advisory: https://github.com/rnpgp/rnp/security/advisories/GHSA-45gc-pqf8-xjf9
+CVE: CVE-2026-144689
+---
+ comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp |  8 +++++-
+ comm/third_party/rnp/src/tests/cipher.cpp        | 35 ++++++++++++++++++++++++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp b/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp
+index 17e4fa1830..1a74100ee1 100644
+--- a/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp
++++ b/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp
+@@ -225,6 +225,12 @@ Key::sign(rnp::RNG &rng, Signature &sig, const rnp::secure_bytes &hash) const
+ rnp_result_t
+ Key::verify(const Signature &sig, const rnp::secure_bytes &hash) const
+ {
++    size_t q_order = q.size();
++    if ((sig.r.size() > q_order) || (sig.s.size() > q_order)) {
++        RNP_LOG("Wrong signature");
++        return RNP_ERROR_BAD_PARAMETERS;
++    }
++
+     /* Load secret key to EVP key */
+     auto evpkey = load_key(*this, false);
+     if (!evpkey) {
+@@ -245,7 +251,7 @@ Key::verify(const Signature &sig, const rnp::secure_bytes &hash) const
+         return RNP_ERROR_GENERIC;
+     }
+     /* signature is two q-group numbers + DER encoding, 16 safe enough */
+-    std::vector<uint8_t> dersig(2 * q.size() + 16);
++    std::vector<uint8_t> dersig(2 * q_order + 16);
+     size_t               siglen = dersig.size();
+     if (!encode_sig(dersig.data(), &siglen, sig)) {
+         return RNP_ERROR_GENERIC;
+diff --git a/comm/third_party/rnp/src/tests/cipher.cpp b/comm/third_party/rnp/src/tests/cipher.cpp
+index 3f2dd77446..ee9af6b092 100644
+--- a/comm/third_party/rnp/src/tests/cipher.cpp
++++ b/comm/third_party/rnp/src/tests/cipher.cpp
+@@ -624,6 +624,41 @@ TEST_F(rnp_tests, test_dsa_verify_negative)
+     assert_int_equal(key1.verify(global_ctx, sig, hash), RNP_ERROR_SIGNATURE_INVALID);
+ }
+ 
++TEST_F(rnp_tests, test_dsa_verify_rs_size_check)
++{
++    uint8_t       message[PGP_MAX_HASH_SIZE];
++    pgp_key_pkt_t sec_key;
++
++    global_ctx.rng.get(message, sizeof(message));
++
++    rnp::KeygenParams keygen(PGP_PKA_DSA, global_ctx);
++    keygen.set_hash(PGP_HASH_SHA256);
++    auto &dsa = dynamic_cast<pgp::DSAKeyParams &>(keygen.key_params());
++    dsa.set_bits(1024);
++    dsa.set_qbits(160);
++    assert_true(keygen.generate(sec_key, true));
++
++    auto &              key = *sec_key.material;
++    rnp::secure_bytes   hash(message, message + rnp::Hash::size(keygen.hash()));
++    pgp::DSASigMaterial sig(keygen.hash());
++    assert_rnp_success(key.sign(global_ctx, sig, hash));
++    assert_rnp_success(key.verify(global_ctx, sig, hash));
++
++    // r and s must not be longer than q, on every backend
++    std::vector<uint8_t> big(512, 0xAB);
++    pgp::DSASigMaterial  big_r(sig);
++    big_r.sig.r.assign(big.data(), big.size());
++    assert_int_equal(key.verify(global_ctx, big_r, hash), RNP_ERROR_BAD_PARAMETERS);
++    pgp::DSASigMaterial big_s(sig);
++    big_s.sig.s.assign(big.data(), big.size());
++    assert_int_equal(key.verify(global_ctx, big_s, hash), RNP_ERROR_BAD_PARAMETERS);
++    // r as long as q but not below it goes to the signature check
++    std::vector<uint8_t> top(dsa.qbits() / 8, 0xFF);
++    pgp::DSASigMaterial  top_r(sig);
++    top_r.sig.r.assign(top.data(), top.size());
++    assert_int_equal(key.verify(global_ctx, top_r, hash), RNP_ERROR_SIGNATURE_INVALID);
++}
++
+ #if defined(ENABLE_PQC)
+ TEST_F(rnp_tests, kyber_ecdh_roundtrip)
+ {

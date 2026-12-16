@@ -1,0 +1,68 @@
+From ee2098add670524709374e16da44eb25f9c28e2d Mon Sep 17 00:00:00 2001
+From: Ana Bobillo <anabobillo3@gmail.com>
+Date: Tue, 20 Oct 2026 00:01:36 +0200
+Subject: [PATCH] crypto: make the OpenSSL DSA and ECDSA encode_sig() respect
+ the buffer size
+
+encode_sig() in dsa_ossl.cpp and ecdsa_ossl.cpp takes the output buffer
+and its size in *len, but only ever wrote *len back: i2d_DSA_SIG() and
+i2d_ECDSA_SIG() wrote the whole encoding into the buffer whatever its
+size. Whether it fitted was left to each caller's sizing, which is how
+the DSA verify buffer could be overrun by an r or s longer than q.
+
+Ask OpenSSL for the encoded length first, as the composite ECDSA code
+in exdsa_ecdhkem_ossl.cpp already does to size its buffer, and refuse
+to encode a signature that does not fit in *len bytes, so that no
+caller can be overrun whatever the size of r and s. Both callers size
+their buffers for every valid signature, so nothing changes for them.
+
+Adaptation: Apply the upstream change unchanged under Thunderbird's
+vendored RNP path.
+
+Upstream-PR: https://github.com/rnpgp/rnp/pull/2506
+Advisory: https://github.com/rnpgp/rnp/security/advisories/GHSA-45gc-pqf8-xjf9
+CVE: CVE-2026-144689
+---
+ comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp   | 8 +++++++-
+ comm/third_party/rnp/src/lib/crypto/ecdsa_ossl.cpp | 9 ++++++++-
+ 2 files changed, 15 insertions(+), 2 deletions(-)
+
+diff --git a/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp b/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp
+index 1a74100ee1..4ef7b79a51 100644
+--- a/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp
++++ b/comm/third_party/rnp/src/lib/crypto/dsa_ossl.cpp
+@@ -65,7 +65,13 @@ encode_sig(uint8_t *data, size_t *len, const Signature &sig)
+         return false;
+     }
+     DSA_SIG_set0(dsig.get(), r.own(), s.own());
+-    auto outlen = i2d_DSA_SIG(dsig.get(), &data);
++    /* *len is the size of data: check that the encoding fits before writing it */
++    auto outlen = i2d_DSA_SIG(dsig.get(), NULL);
++    if ((outlen <= 0) || ((size_t) outlen > *len)) {
++        RNP_LOG("Failed to encode signature.");
++        return false;
++    }
++    outlen = i2d_DSA_SIG(dsig.get(), &data);
+     if (outlen < 0) {
+         RNP_LOG("Failed to encode signature.");
+         return false;
+diff --git a/comm/third_party/rnp/src/lib/crypto/ecdsa_ossl.cpp b/comm/third_party/rnp/src/lib/crypto/ecdsa_ossl.cpp
+index f8dcaadb1f..361ff76b92 100644
+--- a/comm/third_party/rnp/src/lib/crypto/ecdsa_ossl.cpp
++++ b/comm/third_party/rnp/src/lib/crypto/ecdsa_ossl.cpp
+@@ -62,7 +62,14 @@ encode_sig(uint8_t *data, size_t *len, const ec::Signature &sig)
+         return false;
+     }
+     ECDSA_SIG_set0(dsig, r.own(), s.own());
+-    int outlen = i2d_ECDSA_SIG(dsig, &data);
++    /* *len is the size of data: check that the encoding fits before writing it */
++    int outlen = i2d_ECDSA_SIG(dsig, NULL);
++    if ((outlen <= 0) || ((size_t) outlen > *len)) {
++        RNP_LOG("Failed to encode signature.");
++        ECDSA_SIG_free(dsig);
++        return false;
++    }
++    outlen = i2d_ECDSA_SIG(dsig, &data);
+     ECDSA_SIG_free(dsig);
+     if (outlen < 0) {
+         RNP_LOG("Failed to encode signature.");

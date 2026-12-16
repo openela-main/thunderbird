@@ -136,7 +136,7 @@ end}
 Summary: Mozilla Thunderbird mail/newsgroup client
 Name: thunderbird
 Version: 153.9.0
-Release: 1%{?dist}
+Release: 2%{?dist}
 URL: http://www.mozilla.org/projects/thunderbird/
 License: MPLv1.1 or GPLv2+ or LGPLv2+
 
@@ -246,6 +246,21 @@ Patch132: rnp-export-both-tradional-and-pqc-subkeys.patch
 Patch133: thunderbird-build-rnp-with-pqc-backend.patch
 Patch134: thunderbird-add-pqc-support-to-openpgp.patch
 
+# RNP security backports
+# https://github.com/rnpgp/rnp/pull/2477
+# Packet dump limits; #2555 below covers verify/decrypt (CVE-2026-144697).
+Patch135: rnp-librepgp-cap-decompressed-data-and-packet-count-during-dump.patch
+Patch136: rnp-librepgp-store-raw-budget-pointer-in-the-dump-limiter-param.patch
+# CVE-2026-144697: https://github.com/advisories/GHSA-66qp-cc68-9x65
+# https://github.com/rnpgp/rnp/pull/2555
+Patch137: rnp-librepgp-bound-decompressed-data-during-message-processing.patch
+# CVE-2026-144689: https://github.com/rnpgp/rnp/security/advisories/GHSA-45gc-pqf8-xjf9
+# https://github.com/rnpgp/rnp/pull/2506
+Patch138: rnp-crypto-check-the-dsa-signature-size-in-the-openssl-backend-verify.patch
+Patch139: rnp-crypto-make-the-openssl-dsa-and-ecdsa-encode-sig-respect-the-buffer-size.patch
+# CVE-2026-144690: https://github.com/rnpgp/rnp/security/advisories/GHSA-6vr8-2f6h-j5q2
+# https://github.com/rnpgp/rnp/pull/2634
+Patch140: rnp-librepgp-skip-the-cfb-quick-check-for-public-key-session-keys-on-mdc-protected-data.patch
 
 # ---- Fedora specific patches ----
 Patch151: firefox-enable-addons.patch
@@ -1071,6 +1086,14 @@ echo "--------------------------------------------"
 %patch -P134 -p1 -b .add-pqc-support-to-openpgp
 %endif
 
+# RNP security backports
+%patch -P135 -p1 -b .rnp-dump-limits
+%patch -P136 -p1 -b .rnp-dump-limiter-budget-pointer
+%patch -P137 -p1 -b .rnp-message-decompression-limit
+%patch -P138 -p1 -b .rnp-dsa-sig-size
+%patch -P139 -p1 -b .rnp-der-sig-size
+%patch -P140 -p1 -b .rnp-cfb-quick-check
+
 # ---- Fedora specific patches ----
 %patch -P151 -p1 -b .addons
 %patch -P152 -p1 -b .rhbz-1173156
@@ -1674,6 +1697,17 @@ gtk-update-icon-cache %{_datadir}/icons/hicolor &>/dev/null || :
 %changelog
 * Wed Dec 16 2026 Release Engineering <releng@openela.org> - 153.9.0
 - Add OpenELA debranding
+
+* Mon Dec 14 2026 Jan Grulich <jgrulich@redhat.com> - 153.9.0-2
+- Fix security issues in RNP:
+  - Denial of service via heap-based buffer overflow during DSA
+    signature verification
+    Resolves: RHEL-329989
+  - Denial of service via unbounded decompression of compressed
+    data packets
+    Resolves: RHEL-330084
+  - Information disclosure via cryptographic decryption oracle
+    Resolves: RHEL-330053
 
 * Tue Dec  8 2026 Jan Horak <jhorak@redhat.com> - 153.9.0-1
 - Update to 153.9.0 ESR
